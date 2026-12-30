@@ -601,13 +601,6 @@ service is running. Don't run the foreground watcher and automatic watcher
 at the same time, or also use `sidepulse wrap pi` or the Pi extension for the
 same panes.
 
-Remote Rex hosts saved in `rex hosts list` are watched too, using one
-long-lived `rex events` stream per host. Their sessions appear with an origin
-of `Rex · <host label>` and are read-only: the monitor only lists and reads
-pane status, and never sends input or creates blocks. A host that cannot be
-reached (ssh refused, asleep) is retried every 30 seconds, so each host costs
-at most one connection at a time.
-
 ### Herdr
 
 The bundled plugin supports macOS and Linux with Herdr 0.9.3 or newer.

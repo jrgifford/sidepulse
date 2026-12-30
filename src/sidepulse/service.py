@@ -74,13 +74,6 @@ class SidePulseService:
                 target=monitor_remote_herdr, args=(self.stop_event, self.program_state.submit),
                 daemon=True, name="SidePulse Herdr",
             ).start()
-            from .rex_remote import monitor_remote_rex
-            if self.rex.binary:
-                threading.Thread(
-                    target=monitor_remote_rex,
-                    args=(self.stop_event, self.program_state.submit, self.rex.binary),
-                    daemon=True, name="SidePulse Rex Remote",
-                ).start()
             from .chatgpt_cloud import monitor_chatgpt_cloud
             threading.Thread(
                 target=monitor_chatgpt_cloud, args=(self.stop_event, self.program_state.submit),

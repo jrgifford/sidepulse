@@ -7,7 +7,6 @@ from typing import Any
 
 
 REMOTE_HERDR_ORIGIN = "Herdr · "
-REMOTE_REX_ORIGIN = "Rex · "
 
 
 class AgentMode(str, Enum):
@@ -90,23 +89,6 @@ class AgentStatus:
     @property
     def is_remote_herdr(self) -> bool:
         return bool(self.origin and self.origin.startswith(REMOTE_HERDR_ORIGIN))
-
-    @property
-    def is_remote_rex(self) -> bool:
-        return bool(self.origin and self.origin.startswith(REMOTE_REX_ORIGIN))
-
-    @property
-    def is_remote(self) -> bool:
-        """A session on another machine: no local reopen, focus, or open actions."""
-        return self.is_remote_herdr or self.is_remote_rex
-
-    @property
-    def remote_label(self) -> str:
-        if self.is_remote_herdr:
-            return self.origin.removeprefix(REMOTE_HERDR_ORIGIN)
-        if self.is_remote_rex:
-            return self.origin.removeprefix(REMOTE_REX_ORIGIN)
-        return ""
 
     @property
     def priority(self) -> int:
