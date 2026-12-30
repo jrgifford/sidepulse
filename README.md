@@ -579,6 +579,28 @@ The extension uses Pi 1.11's lifecycle events and reports working, waiting for
 input, done, and error states to the local SidePulse service. It clears its status
 when the Pi session closes or switches.
 
+### Rex
+
+To automatically use native status from Pi and other OSC 7501 programs in Rex:
+
+```sh
+sidepulse setup rex
+```
+
+This opts in and starts or restarts the existing SidePulse service. The service
+keeps one watcher connected to the default local Rex server and retries if it
+is unavailable, without starting Rex. No additional login item, menu-bar app, or
+agent hooks are installed. Disable it with `sidepulse setup rex --uninstall`.
+Changing the setting via setup restarts a running service and resets its
+in-memory session list.
+
+The watcher tracks one status per Rex terminal, clears it when Rex removes the
+status or closes the pane, and does not forward titles or messages. To try it
+without opting in, run `sidepulse rex watch` in a terminal while the SidePulse
+service is running. Don't run the foreground watcher and automatic watcher
+at the same time, or also use `sidepulse wrap pi` or the Pi extension for the
+same panes.
+
 ### Herdr
 
 The bundled plugin supports macOS and Linux with Herdr 0.9.3 or newer.
