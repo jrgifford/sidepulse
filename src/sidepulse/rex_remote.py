@@ -1,17 +1,17 @@
-"""Report StatusPulse status from Rex's saved machines through the local daemon.
+"""Forward status from Rex servers on other machines through the local daemon.
 
-Rex is a terminal multiplexer whose server can be local or remote. The local
-watcher in ``rex.py`` follows the default local server and its event stream.
-This module follows the hosts saved in Rex's host list (``rex hosts list``),
-one poll per host, the same way ``herdr_remote.py`` follows Herdr's saved
-machines. Remote hosts are read-only: the monitor only calls ``ls`` and
-``block call ... program_status`` and never sends input or creates blocks.
+The local watcher in ``rex.py`` follows the default local Rex server with one
+``rex events --all --json`` stream. This module does the same for the hosts
+saved in Rex's host list (``rex hosts list``), one long-lived stream per host,
+so a remote host costs one connection rather than one per pane per poll.
 
-Remote panes get an origin of ``Rex · <host label>`` so they can be told apart
-from local panes in the status bar and menu.
+Remote hosts are read-only: the monitor only lists sessions and reads pane
+program status, and never sends input or creates blocks. Remote panes get an
+origin of ``Rex · <host label>`` so they can be told apart from local panes.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -26,12 +26,11 @@ from .program_status import CONTEXT_LIMITS, StatusError
 from .rex import TERMINAL, pane_status
 
 ORIGIN = REMOTE_REX_ORIGIN
-POLL_SECONDS = 5
-RETRY_SECONDS = 20
-# Long enough for an ssh host to answer, short enough that a dead host does
-# not hold the service loop. The remote poll runs in its own thread.
-REX_TIMEOUT = "3s"
 SCOPE_PREFIX = "rex-remote:"
+# A host that is unreachable at startup is retried this long after its stream
+# ends, without blocking the other hosts.
+RETRY_SECONDS = 30
+REX_TIMEOUT = "3s"
 
 
 def rex_binary() -> str:
@@ -84,100 +83,150 @@ def remote_hosts() -> list[dict]:
     return result
 
 
+class RemoteRexHost:
+    """Follow one remote Rex server: one event stream, one sync on connect."""
+
+    def __init__(self, host: dict, submit: Callable[[dict], dict]):
+        self.host = host
+        self.label = host["label"]
+        self.origin = clean_text(f"{ORIGIN}{self.label}", CONTEXT_LIMITS["origin"] - 20)
+        self.submit = submit
+        # scope -> report last submitted for this host
+        self.sent: dict[str, dict] = {}
+
+    def publish(self, block_id: str, status: dict):
+        scope = SCOPE_PREFIX + block_id
+        report = {"v": 1, "type": "program_status", "scope": scope,
+                  "status": status, "context": {"origin": self.origin}}
+        previous = self.sent.get(scope)
+        if previous is not None and previous["status"] == status:
+            return
+        self.submit(report)
+        if status["state"] == "clear":
+            self.sent.pop(scope, None)
+        else:
+            self.sent[scope] = report
+
+    def sync_block(self, session_id: str, block_id: str):
+        try:
+            reply = _json(self.label, "block", "call", "-s", session_id, "-b", block_id,
+                          "program_status")
+        except subprocess.CalledProcessError:
+            # A terminal can close or move between listing it and reading its status.
+            # Do not replace a known status with clear unless we confirm removal.
+            return
+        self.publish(block_id, pane_status(reply.get("records") or []))
+
+    def sync(self):
+        blocks = {}
+        for session in _json(self.label, "ls", "--json")["sessions"]:
+            session_id = session.get("session_id")
+            if not isinstance(session_id, str) or not session_id:
+                continue
+            for block in _json(self.label, "block", "ls", "-s", session_id, "--json")["blocks"]:
+                if isinstance(block, dict) and block.get("creator_name") == TERMINAL:
+                    block_id = block.get("block_id")
+                    if isinstance(block_id, str) and block_id:
+                        blocks[block_id] = session_id
+        for block_id in self.sent_keys() - blocks.keys():
+            self.publish(block_id, {"state": "clear"})
+        for block_id, session_id in blocks.items():
+            self.sync_block(session_id, block_id)
+
+    def sent_keys(self) -> set[str]:
+        return {scope.removeprefix(SCOPE_PREFIX) for scope in self.sent}
+
+    def event(self, event: dict):
+        if event.get("type") == "session_destroyed":
+            self.sync()
+        if event.get("type") != "session_event":
+            return
+        session = event.get("payload") or {}
+        inner = session.get("event") or {}
+        if inner.get("type") == "block_closed":
+            block_id = (inner.get("payload") or {}).get("block_id")
+            if isinstance(block_id, str) and block_id:
+                self.publish(block_id, {"state": "clear"})
+        elif inner.get("type") == "block_event":
+            payload = inner.get("payload") or {}
+            if (payload.get("creator_name") == TERMINAL
+                    and payload.get("name") in ("program_status_changed", "program_status_removed")):
+                session_id = session.get("session_id")
+                block_id = payload.get("block_id")
+                if isinstance(session_id, str) and isinstance(block_id, str):
+                    self.sync_block(session_id, block_id)
+
+    def clear(self):
+        for block_id in self.sent_keys():
+            with contextlib.suppress(OSError, StatusError):
+                self.publish(block_id, {"state": "clear"})
+
+    def run(self, stop: threading.Event):
+        while not stop.is_set():
+            try:
+                with subprocess.Popen(
+                    _command(self.label, "events", "--all", "--json"),
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                ) as events:
+                    try:
+                        self.sync()
+                        for line in events.stdout:
+                            if stop.is_set():
+                                break
+                            try:
+                                self.event(json.loads(line))
+                            except (ValueError, KeyError, TypeError):
+                                continue
+                    finally:
+                        if events.poll() is None:
+                            events.terminate()
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+                print(f"sidepulse Rex host {self.label}: {exc}", file=sys.stderr)
+            finally:
+                self.clear()
+            if stop.is_set():
+                return
+            # A stream that ended (host asleep, ssh dropped, server restarted)
+            # is retried without tearing down the other hosts.
+            stop.wait(RETRY_SECONDS)
+
+
 class RemoteRexMonitor:
     def __init__(self, stop: threading.Event, submit: Callable[[dict], dict]):
         self.stop = stop
         self.submit = submit
-        # host id -> {scope: report}
-        self.reported: dict[str, dict[str, dict]] = {}
-        self.retry_at: dict[str, float] = {}
+        self.hosts: dict[str, threading.Thread] = {}
 
-    def run(self) -> None:
+    def _reap(self):
+        for host_id in [hid for hid, thread in self.hosts.items() if not thread.is_alive()]:
+            self.hosts.pop(host_id, None)
+
+    def sync(self):
+        """Start a stream for each saved host that does not have one."""
+        self._reap()
+        for host in remote_hosts():
+            if host["id"] in self.hosts:
+                continue
+            thread = threading.Thread(
+                target=RemoteRexHost(host, self.submit).run,
+                args=(self.stop,),
+                daemon=True,
+                name=f"SidePulse Rex {host['label']}",
+            )
+            thread.start()
+            self.hosts[host["id"]] = thread
+
+    def run(self):
         while not self.stop.is_set():
             try:
-                self.poll()
+                self.sync()
             except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
                 print(f"sidepulse Rex monitor: {exc}", file=sys.stderr)
-            self.stop.wait(POLL_SECONDS)
+            self.stop.wait(5)
 
-    def poll(self) -> None:
-        hosts = remote_hosts()
-        current = {host["id"]: host for host in hosts}
-        for host_id in self.reported.keys() - current.keys():
-            self.publish(host_id, {})
-            self.reported.pop(host_id, None)
-        self.retry_at = {host_id: value for host_id, value in self.retry_at.items() if host_id in current}
-
-        for host_id, host in current.items():
-            if self.stop.is_set():
-                return
-            if time.monotonic() < self.retry_at.get(host_id, 0):
-                continue
-            origin = clean_text(f"{ORIGIN}{host['label']}", CONTEXT_LIMITS["origin"] - 20)
-            try:
-                reports = self.reports_for(host["label"], origin)
-            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-                # A host that went away keeps its last state for a while, then is
-                # shown as disconnected rather than a stale working value.
-                self.retry_at[host_id] = time.monotonic() + RETRY_SECONDS
-                self.publish(host_id, {
-                    scope: {
-                        **report,
-                        "status": {**report["status"], "state": "idle"},
-                        "context": {**report["context"], "origin": origin + " · Disconnected"},
-                    }
-                    for scope, report in self.reported.get(host_id, {}).items()
-                })
-                continue
-
-            self.retry_at.pop(host_id, None)
-            self.publish(host_id, reports)
-
-    def reports_for(self, host_label: str, origin: str) -> dict[str, dict]:
-        # -S selects a server by its label or address, not its host:<uuid> id.
-        reports: dict[str, dict] = {}
-        for session in _json(host_label, "ls", "--json")["sessions"]:
-            session_id = session.get("session_id")
-            if not isinstance(session_id, str) or not session_id:
-                continue
-            blocks = _json(host_label, "block", "ls", "-s", session_id, "--json")["blocks"]
-            for block in blocks:
-                if not isinstance(block, dict) or block.get("creator_name") != TERMINAL:
-                    continue
-                block_id = block.get("block_id")
-                if not isinstance(block_id, str) or not block_id:
-                    continue
-                try:
-                    reply = _json(host_label, "block", "call", "-s", session_id, "-b", block_id,
-                                  "program_status")
-                except subprocess.CalledProcessError:
-                    continue
-                status = pane_status(reply.get("records") or [])
-                if status["state"] == "clear":
-                    continue
-                reports[SCOPE_PREFIX + block_id] = {
-                    "v": 1,
-                    "type": "program_status",
-                    "scope": SCOPE_PREFIX + block_id,
-                    "status": status,
-                    "context": {"origin": origin},
-                }
-        return reports
-
-    def publish(self, host_id: str, reports: dict[str, dict]) -> None:
-        previous = self.reported.setdefault(host_id, {})
-        for scope in previous.keys() - reports.keys():
-            if self.stop.is_set():
-                return
-            self.submit({"v": 1, "type": "program_status", "scope": scope,
-                         "status": {"state": "clear"}})
-            del previous[scope]
-        for scope, report in reports.items():
-            if self.stop.is_set():
-                return
-            if previous.get(scope) != report:
-                self.submit(report)
-                previous[scope] = report
+    def poll(self):
+        """Compatibility name: make sure every saved host has a stream."""
+        self.sync()
 
 
 def monitor_remote_rex(stop: threading.Event, submit: Callable[[dict], dict],
