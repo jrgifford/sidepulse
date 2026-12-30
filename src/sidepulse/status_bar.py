@@ -2439,7 +2439,7 @@ class StatusBarController(NSObject):
         self.refresh_(None)
 
     def open_session(self, status: AgentStatus | object, action: str | None, *, remember: bool) -> None:
-        if not isinstance(status, AgentStatus) or status.is_remote_herdr:
+        if not isinstance(status, AgentStatus) or status.is_remote:
             return
         if action is None and (identity := live_pane_identity(status)):
             try:
@@ -5851,7 +5851,7 @@ def build_session_menu_item(
 ) -> NSMenuItem:
     item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
         native_session_menu_title(status, disambiguate=disambiguate_title),
-        None if status.is_remote_herdr else "openSessionPrimary:",
+        None if status.is_remote else "openSessionPrimary:",
         "",
     )
     item.setTarget_(target)
@@ -5859,8 +5859,9 @@ def build_session_menu_item(
     if status.mode == AgentMode.WAITING_FOR_INPUT and status.message:
         title, _ = session_title_parts(status)
         item.setToolTip_(f"{title}\n{status.message}")
-    elif status.is_remote_herdr or live_pane_identity(status):
-        item.setToolTip_("Open this session in Herdr.")
+    elif status.is_remote or live_pane_identity(status):
+        item.setToolTip_("Open this session in Herdr." if status.is_remote_herdr
+                         else "This session is on another machine.")
     image = session_row_icon_for_status(status)
     if image is not None:
         item.setImage_(image)
@@ -5875,8 +5876,8 @@ def native_session_menu_title(status: AgentStatus, *, disambiguate: bool = False
         short_id = status.session_id.removeprefix(PROGRAM_ID_PREFIX)[:8]
         title = f"{title} ({short_id})"
     parts = [title]
-    if status.is_remote_herdr:
-        parts.insert(0, status.origin.removeprefix(REMOTE_HERDR_ORIGIN))
+    if status.is_remote:
+        parts.insert(0, status.remote_label)
     if project:
         parts.append(project)
     return "  ".join(parts)
@@ -6329,7 +6330,7 @@ def recent_statuses(
     remote_herdr: bool = False,
 ) -> list[AgentStatus]:
     statuses = coalesced_menu_statuses(
-        row for row in menu_statuses(snapshot, settings) if row.is_remote_herdr == remote_herdr
+        row for row in menu_statuses(snapshot, settings) if row.is_remote == remote_herdr
     )
     statuses.sort(key=lambda status: (status.priority, -status.updated_at.timestamp()))
     return statuses[:limit]
@@ -6391,8 +6392,8 @@ def coalesce_statuses_by_key(statuses, key_fn) -> list[AgentStatus]:
 
 
 def menu_session_coalesce_key(status: AgentStatus) -> tuple[str, ...] | None:
-    if status.is_remote_herdr and status.session_link:
-        return ("remote_herdr", status.session_link)
+    if status.is_remote and status.session_link:
+        return ("remote", status.session_link)
     if not status.session_id:
         return None
     return ("session", status.provider.lower(), status.session_id)
